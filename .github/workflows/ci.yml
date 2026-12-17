@@ -1,0 +1,109 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+env:
+  PYTHONDONTWRITEBYTECODE: "1"
+
+jobs:
+  tiktok-studio-ci:
+    name: Python Lint, Unit Tests & MCP Smoke Gate
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Verify Clean Architecture LOC ceiling (<= 800) & version sync
+        run: |
+          python3 - << 'EOF'
+          import json
+          import os
+          import pathlib
+          import re
+          import sys
+
+          root = pathlib.Path(".").resolve()
+          manifest = json.loads((root / "module.json").read_text(encoding="utf-8"))
+          mver = manifest["version"]
+          dom = (root / "tiktok_studio" / "domain.py").read_text(encoding="utf-8")
+          match = re.search(r'^MODULE_VERSION\s*=\s*"([^"]+)"', dom, re.M)
+          assert match and match.group(1) == mver, f"Version mismatch: {match} vs {mver}"
+          assert os.access(root / manifest["entrypoint"], os.X_OK), "run.sh must be executable"
+
+          for path in sorted(root.rglob("*.py")):
+              if "tests" in path.parts or "__pycache__" in path.parts:
+                  continue
+              lines = len(path.read_text(encoding="utf-8").splitlines())
+              if lines > 800:
+                  sys.exit(f"{path} exceeds 800-line ceiling ({lines} lines)")
+          print(f"Architecture & version sync verified for tiktok-studio v{mver}")
+          EOF
+
+      - name: Install Ruff & lint Python sources
+        run: |
+          python3 -m pip install --quiet --only-binary :all: ruff==0.9.10
+          python3 -m py_compile adapter.py tiktok_studio/*.py tests/*.py
+          python3 -m ruff check --select E,F,W,B --ignore E501 adapter.py tiktok_studio tests
+
+      - name: Run unit & security test suite
+        run: python3 -m unittest discover -s tests -v
+
+      - name: Run out-of-process stdio-stream /health & Streamable HTTP /mcp smoke check
+        run: |
+          python3 - << 'EOF'
+          import json
+          import os
+          import shutil
+          import subprocess
+          import tempfile
+
+          tmp = tempfile.mkdtemp(prefix="tt_ci_smoke_")
+          try:
+              frames = [
+                  {"id": "h1", "method": "GET", "path": "/custom/tiktok/health"},
+                  {
+                      "id": "m1",
+                      "method": "POST",
+                      "path": "/custom/tiktok/mcp",
+                      "headers": {"content-type": "application/json"},
+                      "body": json.dumps({
+                          "jsonrpc": "2.0",
+                          "id": 1,
+                          "method": "initialize",
+                          "params": {
+                              "protocolVersion": "2025-11-25",
+                              "capabilities": {},
+                              "clientInfo": {"name": "ci-smoke", "version": "1.0.0"},
+                          },
+                      }),
+                  },
+                  {
+                      "id": "m2",
+                      "method": "POST",
+                      "path": "/custom/tiktok/mcp",
+                      "headers": {"content-type": "application/json"},
+                      "body": json.dumps({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}}),
+                  },
+              ]
+              payload = "\n".join(json.dumps(f) for f in frames) + "\n"
+              env = {**os.environ, "TIKTOK_STUDIO_CONFIG_DIR": tmp, "TIKTOK_STUDIO_MEDIA_DIR": tmp}
+              proc = subprocess.run(["./run.sh"], input=payload, text=True, capture_output=True, env=env, timeout=15, check=True)
+              lines = [json.loads(line) for line in proc.stdout.splitlines() if line.strip()]
+              assert len(lines) == 3, f"Expected 3 frames, got {len(lines)}"
+              assert lines[0]["status"] == 200 and json.loads(lines[0]["body"])["status"] == "healthy"
+              assert lines[1]["status"] == 200 and "result" in json.loads(lines[1]["body"])
+              tools = json.loads(lines[2]["body"])["result"]["tools"]
+              assert len(tools) == 5, f"Expected 5 MCP tools, got {tools}"
+              print("Out-of-process stdio-stream /health + Streamable HTTP /mcp smoke check PASSED")
+          finally:
+              shutil.rmtree(tmp, ignore_errors=True)
+          EOF

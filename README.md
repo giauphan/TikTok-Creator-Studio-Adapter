@@ -1,21 +1,22 @@
 # TikTok Creator Studio Adapter (`tiktok-studio`)
 
-Self-contained **TikTok Creator Studio** provider module for [Toolcase Gateway](https://github.com/giauphan/toolcase-gateway-rs).
+Self-contained **TikTok Creator Studio** provider & Streamable HTTP MCP module (`v1.1.0`) for [Toolcase Gateway](https://github.com/giauphan/toolcase-gateway-rs).
 
-Provides creator post listings, watermark-free CDN video download link resolution (`playAddr`), HAR capture credential extraction (`download-tiktok.har`), video upload authorization, and post publishing—with an automatic schema-driven UI configuration form in the Gateway Dashboard.
-
----
+Provides creator post listings, watermark-free CDN video download link resolution (`playAddr`), HAR capture credential extraction (`download-tiktok.har`), ByteDance TOS (`AWS4-HMAC-SHA256`) video upload + `_signature` / `X-Bogus` signing, immediate or scheduled video publishing, Streamable HTTP MCP (`2025-11-25` / `2025-03-26`), and an XSS-hardened configuration UI in the Gateway Dashboard.
 
 ## 1. Install into Toolcase Gateway
 
-### Via Dashboard UI (1-Click or Custom GitHub Install)
-1. Open `http://127.0.0.1:28130/dashboard#module-catalog`.
-2. Click **Explore & install** on **TikTok Creator Studio Adapter** (`tiktok-studio`), or paste:
-   ```text
-   https://github.com/giauphan/TikTok-Creator-Studio-Adapter.git
-   ```
+### From `gateway-modules` Monorepo
+```bash
+curl -X POST http://127.0.0.1:28130/api/v1/dashboard/modules/install \
+  -H "Content-Type: application/json" \
+  -d '{
+    "id": "tiktok-studio",
+    "source": "https://github.com/giauphan/gateway-modules/tree/main/modules/tiktok-studio"
+  }'
+```
 
-### Via REST API
+### From Standalone `TikTok-Creator-Studio-Adapter` Repository
 ```bash
 curl -X POST http://127.0.0.1:28130/api/v1/dashboard/modules/install \
   -H "Content-Type: application/json" \
@@ -25,72 +26,32 @@ curl -X POST http://127.0.0.1:28130/api/v1/dashboard/modules/install \
   }'
 ```
 
----
-
-## 2. Automatic UI Configuration & Menu Positioning
-
-All configuration metadata and `config_schema` live inside [`module.json`](./module.json):
-- **Dashboard Provider Settings Tab**: Automatically generated at `/dashboard#provider-settings` (`tiktok-studio`).
-- **Standalone Module Config Page**: Automatically served at `/modules/tiktok-studio/config` (and module-owned UI at `/custom/tiktok/ui`).
-- **Menu Position Controls**: Can be positioned in `providers`, `sidebar`, `studios`, or `hidden` via `POST /api/v1/dashboard/modules/position`.
-
----
-
-## 3. Module Endpoints (`/tiktok` & `/custom/tiktok`)
+## 2. Endpoints (`/custom/tiktok` & `/tiktok`)
 
 | Method & Path | Description |
 |---|---|
-| `GET /tiktok/ui` | Self-contained HTML configuration & HAR import UI |
-| `GET /tiktok/v1/status` | Module readiness and masked credential status |
-| `GET /tiktok/v1/user` | Fetch authenticated Creator profile (`user_id`, `nickname`) |
-| `GET /tiktok/v1/config` | Read current masked configuration |
-| `POST /tiktok/v1/config` | Update `base_url`, `cookie`, `csrf_token`, `enabled` |
-| `POST /tiktok/v1/config/har` | Extract credentials from a DevTools HAR capture (`download-tiktok.har`) |
-| `GET /tiktok/v1/items?cursor=0&count=10` | List creator videos with stats and watermark-free `download_url` |
-| `GET /tiktok/v1/download?item_id=<id>` | Resolve direct watermark-free CDN download link |
-| `GET /tiktok/v1/upload/auth` | Request upload authorization (`video_token_v5`, `store_region`) |
-| `POST /tiktok/v1/publish` | Publish or schedule video post (`video_path` or `video_id`, caption, `schedule_time`) |
+| `GET /custom/tiktok/health` | Gateway health & diagnostic probe (`status: "healthy"`, `version: "1.1.0"`) |
+| `POST /custom/tiktok/mcp` | Streamable HTTP MCP JSON-RPC 2.0 (`initialize`, `tools/list`, `tools/call`, single & batch) |
+| `GET /custom/tiktok/mcp/sse` | Legacy MCP SSE discovery stream (`event: endpoint`) |
+| `GET /custom/tiktok/ui` | Self-contained XSS-hardened HTML configuration & HAR import UI |
+| `GET /custom/tiktok/v1/status` | Module readiness and masked credential status |
+| `GET /custom/tiktok/v1/user` | Fetch authenticated Creator profile (`user_id`, `nickname`, `avatar_thumb`) |
+| `GET /custom/tiktok/v1/config` | Read current masked configuration |
+| `POST /custom/tiktok/v1/config` | Atomically update `base_url`, `cookie`, `csrf_token`, `enabled` (`0600`) |
+| `POST /custom/tiktok/v1/config/har` | Extract credentials from a DevTools HAR capture (`download-tiktok.har`) |
+| `GET /custom/tiktok/v1/items?cursor=0&count=10` | List creator videos with stats, `is_scheduled`, and watermark-free `download_url` |
+| `GET /custom/tiktok/v1/download?item_id=<id>` | Resolve direct watermark-free CDN download link |
+| `GET /custom/tiktok/v1/upload/auth` | Request upload authorization (`video_token_v5`, `store_region`) |
+| `POST /custom/tiktok/v1/publish` | Publish or schedule video post (`video_path`, `video_base64`, or `video_id`, caption, `schedule_time`) |
 
----
+## 3. Media Path Sandboxing & Video Publishing
 
-## 4. Video Publishing & Scheduling Workflows
+Local `video_path` uploads are strictly sandboxed inside `TIKTOK_STUDIO_MEDIA_DIR` (colon-separated directories, defaulting to `./media` inside the module directory) and restricted to regular video files (`.mp4`, `.mov`, `.webm`, `.mkv`, `.m4v`) with symlinks and path traversal rejected. Callers can also pass `video_base64` or a pre-uploaded `video_id`.
 
-For complete instructions, request parameters, and Python examples, see the [Video Publishing Guide](./docs/PUBLISHING.md).
+See the [Video Publishing Guide](./docs/PUBLISHING.md) for end-to-end 1-step and scheduled publishing examples.
 
-### 1-Step Direct Publishing (Recommended)
-Point directly to a local `.mp4` video file; the adapter handles upload chunking and ByteDance TOS signing automatically:
-
-```bash
-curl -X POST http://127.0.0.1:28130/tiktok/v1/publish \
-  -H "Content-Type: application/json" \
-  -d '{
-    "video_path": "/path/to/my_video.mp4",
-    "text": "Created with Toolcase Gateway! #ai #creator #tech",
-    "visibility": "public"
-  }'
-```
-
-### Scheduled Publishing
-Schedule video releases between 15 minutes and 30 days ahead using a Unix timestamp. The adapter automatically authorizes server-side video staging with TikTok Creator Center:
+## 4. Running Tests & Lints
 
 ```bash
-SCHEDULE_TS=$(($(date +%s) + 172800)) # 2 days from now
-
-curl -X POST http://127.0.0.1:28130/tiktok/v1/publish \
-  -H "Content-Type: application/json" \
-  -d "{
-    \"video_path\": \"/path/to/my_video.mp4\",
-    \"text\": \"Scheduled premier release! #ai #future\",
-    \"schedule_time\": ${SCHEDULE_TS}
-  }"
-```
-
-Scheduled videos appear in `GET /tiktok/v1/items` with `"is_scheduled": true` and `"schedule_time"`.
-
----
-
-## 5. Running Tests
-
-```bash
-python3 -m unittest discover -s tests
+python3 -m unittest discover -s tests -v
 ```
