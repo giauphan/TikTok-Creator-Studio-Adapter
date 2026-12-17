@@ -3,7 +3,12 @@
 from __future__ import annotations
 
 from pathlib import Path
-from playwright.sync_api import sync_playwright
+from typing import Any
+
+try:
+    from playwright.sync_api import sync_playwright
+except ImportError:  # pragma: no cover - optional runtime dependency in CI environments
+    sync_playwright = None  # type: ignore[assignment]
 
 _JS_DIR = Path(__file__).resolve().parent / "signer_js"
 _SCRIPTS = ("signer.js", "webmssdk.js", "xbogus.js")
@@ -14,29 +19,34 @@ _STUB_HTML = "<!doctype html><html><head></head><body></body></html>"
 
 class TikTokSigner:
     """Headless signing context using Playwright with local JavaScript stubs.
-    
-    The browser runs in headless mode against a local stub page; no network requests
-    are dispatched outside the local environment.
+
+    The browser runs in headless mode against a local stub page; all routes are
+    intercepted locally so no external network requests leave the process.
     """
 
     def __init__(self, user_agent: str, timeout: float = 30.0):
         self.user_agent = user_agent
         self.timeout = timeout
-        self._pw = None
-        self._browser = None
-        self._context = None
-        self._page = None
+        self._pw: Any = None
+        self._browser: Any = None
+        self._context: Any = None
+        self._page: Any = None
 
     def __enter__(self) -> TikTokSigner:
         self.start()
         return self
 
-    def __exit__(self, *args) -> None:
+    def __exit__(self, *args: Any) -> None:
         self.close()
 
     def start(self) -> None:
         if self._page is not None:
             return
+        if sync_playwright is None:
+            raise RuntimeError(
+                "Playwright is required for live TikTok _signature / X-Bogus generation. "
+                "Install playwright and chromium (`pip install playwright && playwright install chromium`)."
+            )
         self._pw = sync_playwright().start()
         self._browser = self._pw.chromium.launch(headless=True)
         self._context = self._browser.new_context(

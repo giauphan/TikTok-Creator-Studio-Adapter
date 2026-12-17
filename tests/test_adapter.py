@@ -1,12 +1,24 @@
 import json
 import os
+from pathlib import Path
+import shutil
+import stat
 import sys
+import tempfile
+import time
 import unittest
 from unittest.mock import patch
 
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
 
+from adapter import handle_request
+from tiktok_studio.client import (
+    load_module_config,
+    publish_video_post,
+    save_module_config,
+)
 from tiktok_studio.domain import (
+    MODULE_VERSION,
     extract_best_download_url,
     extract_tiktok_config_from_har,
     mask_secret,
@@ -14,10 +26,25 @@ from tiktok_studio.domain import (
     validate_count,
     validate_item_id,
 )
-from adapter import handle_request
+from tiktok_studio.upload import sigv4_headers, upload_video_binary
 
 
 class TestTikTokStudioModule(unittest.TestCase):
+    def setUp(self):
+        self._tmp_dir = tempfile.mkdtemp(prefix="tt_studio_test_")
+        self._env_patch = patch.dict(
+            os.environ,
+            {
+                "TIKTOK_STUDIO_CONFIG_DIR": self._tmp_dir,
+                "TIKTOK_STUDIO_MEDIA_DIR": self._tmp_dir,
+            },
+        )
+        self._env_patch.start()
+
+    def tearDown(self):
+        self._env_patch.stop()
+        shutil.rmtree(self._tmp_dir, ignore_errors=True)
+
     def test_extract_best_download_url_prefers_cdn(self):
         urls = [
             "https://www.tiktok.com/aweme/v1/play/?video_id=v1",
@@ -103,29 +130,60 @@ class TestTikTokStudioModule(unittest.TestCase):
         self.assertEqual(validate_count(10), 10)
         self.assertEqual(mask_secret("sessionid_123456789"), "sess...6789")
 
-    def test_adapter_status_and_ui(self):
-        ui_resp = handle_request({"method": "GET", "path": "/ui"})
+    def test_adapter_status_health_prefix_stripping_and_404(self):
+        ui_resp = handle_request({"method": "GET", "path": "/custom/tiktok/ui"})
         self.assertEqual(ui_resp["status"], 200)
         self.assertIn("TikTok Creator Studio Config", ui_resp["body"])
         self.assertIn("tt-cfg-form", ui_resp["body"])
+        self.assertEqual(ui_resp["headers"]["x-frame-options"], "DENY")
 
-        status_resp = handle_request({"method": "GET", "path": "/v1/status"})
-        self.assertEqual(status_resp["status"], 200)
-        body = json.loads(status_resp["body"])
+        health_resp = handle_request({"method": "GET", "path": "/custom/tiktok/health"})
+        self.assertEqual(health_resp["status"], 200)
+        hbody = json.loads(health_resp["body"])
+        self.assertEqual(hbody["status"], "healthy")
+        self.assertTrue(hbody["ok"])
+        self.assertEqual(hbody["version"], MODULE_VERSION)
+
+        legacy_status = handle_request({"method": "GET", "path": "/tiktok/v1/status"})
+        self.assertEqual(legacy_status["status"], 200)
+        body = json.loads(legacy_status["body"])
         self.assertIn("configured", body)
 
-    @patch("adapter.load_module_config", return_value={"enabled": True, "cookie": "", "base_url": "https://www.tiktok.com/"})
+        not_found = handle_request({"method": "GET", "path": "/custom/tiktok/nonexistent"})
+        self.assertEqual(not_found["status"], 404)
+
+    def test_atomic_config_persistence_and_permissions(self):
+        saved = save_module_config(
+            {
+                "base_url": "https://www.tiktok.com/",
+                "cookie": "sessionid=secret_session_12345",
+                "csrf_token": "csrf_abc_98765",
+                "enabled": True,
+            }
+        )
+        self.assertEqual(saved["base_url"], "https://www.tiktok.com")
+        cfg_file = Path(self._tmp_dir) / "config.json"
+        self.assertTrue(cfg_file.is_file())
+        mode = stat.S_IMODE(cfg_file.stat().st_mode)
+        self.assertEqual(mode, 0o600)
+        reloaded = load_module_config()
+        self.assertEqual(reloaded["cookie"], "sessionid=secret_session_12345")
+
+    @patch(
+        "adapter.load_module_config",
+        return_value={"enabled": True, "cookie": "", "base_url": "https://www.tiktok.com"},
+    )
     def test_publish_visibility_mapping(self, _mock_cfg):
-        # Without cookie, returns 401 Unauthorized
-        resp = handle_request({
-            "method": "POST",
-            "path": "/v1/publish",
-            "body": json.dumps({"text": "test post", "visibility": "only-me"})
-        })
+        resp = handle_request(
+            {
+                "method": "POST",
+                "path": "/custom/tiktok/v1/publish",
+                "body": json.dumps({"text": "test post", "visibility": "only-me"}),
+            }
+        )
         self.assertEqual(resp["status"], 401)
 
     def test_sigv4_headers_generation(self):
-        from tiktok_studio.upload import sigv4_headers
         headers, qs = sigv4_headers(
             sk="test_sk",
             ak="test_ak",
@@ -143,11 +201,49 @@ class TestTikTokStudioModule(unittest.TestCase):
         self.assertIn("Action=ApplyUploadInner", qs)
 
     @patch("tiktok_studio.client.fetch_upstream_json")
+    def test_upload_video_binary_pipeline(self, mock_fetch):
+        mock_fetch.side_effect = [
+            {
+                "video_token_v5": {
+                    "access_key_id": "ak_1",
+                    "secret_acess_key": "sk_1",
+                    "session_token": "st_1",
+                }
+            },
+            {
+                "Result": {
+                    "InnerUploadAddress": {
+                        "UploadNodes": [
+                            {
+                                "Vid": "v09044g40000testvid",
+                                "UploadHost": "tos-alisg-v.tiktokcdn.com",
+                                "SessionKey": "sess_key_1",
+                                "StoreInfos": [
+                                    {
+                                        "StoreUri": "tos-alisg-p-0037/abc123",
+                                        "Auth": "tos_auth_tok",
+                                    }
+                                ],
+                            }
+                        ]
+                    }
+                }
+            },
+            {"code": 2000},
+            {"code": 2000},
+            {"Result": {"Results": [{"Vid": "v09044g40000testvid"}]}},
+        ]
+        cfg = {"base_url": "https://www.tiktok.com", "cookie": "sessionid=123"}
+        vid = upload_video_binary(cfg, {}, b"fake-mp4-binary-payload")
+        self.assertEqual(vid, "v09044g40000testvid")
+        self.assertEqual(mock_fetch.call_count, 5)
+
+    @patch("tiktok_studio.client.fetch_upstream_json")
     @patch("tiktok_studio.client.TikTokSigner")
     @patch("tiktok_studio.client.create_project", return_value="test_creation_id_123")
-    def test_publish_video_post_with_schedule_time(self, _mock_create, mock_signer_cls, mock_fetch):
-        import time
-        from tiktok_studio.client import publish_video_post
+    def test_publish_video_post_with_schedule_time(
+        self, _mock_create, mock_signer_cls, mock_fetch
+    ):
         mock_signer = mock_signer_cls.return_value.__enter__.return_value
         mock_signer.sign.return_value = {"x_bogus": "bogus123", "signature": "sig123"}
         mock_fetch.return_value = {
@@ -156,13 +252,16 @@ class TestTikTokStudioModule(unittest.TestCase):
             "project_status": 1,
             "single_post_resp_list": [{"item_id": "item_888"}],
         }
-        cfg = {"base_url": "https://www.tiktok.com", "cookie": "sessionid=123; msToken=tok456"}
+        cfg = {
+            "base_url": "https://www.tiktok.com",
+            "cookie": "sessionid=123; msToken=tok456",
+        }
         target_time = int(time.time()) + 3600
         body = {
             "video_id": "v09044g4000000000000000000000000",
             "text": "Scheduled post test",
             "schedule_time": target_time,
-            "visibility": "only-me",  # Should be forced to public (0) for schedule
+            "visibility": "only-me",
         }
         res = publish_video_post(cfg, {}, body)
         self.assertEqual(res["status"], "scheduled")
@@ -179,21 +278,45 @@ class TestTikTokStudioModule(unittest.TestCase):
         self.assertEqual(feature["privacy_setting_info"]["allow_ai_remix"], 1)
 
     def test_schedule_time_boundary_validation(self):
-        import time
-        from tiktok_studio.client import publish_video_post
         cfg = {"base_url": "https://www.tiktok.com", "cookie": "sessionid=123;"}
 
-        # Too soon (< 15 mins)
         too_soon = int(time.time()) + 300
         with self.assertRaises(ValueError) as ctx:
-            publish_video_post(cfg, {}, {"video_id": "v123", "schedule_time": too_soon})
+            publish_video_post(
+                cfg, {}, {"video_id": "v123", "schedule_time": too_soon}
+            )
         self.assertIn("at least 15 minutes", str(ctx.exception))
 
-        # Too far (> 30 days)
         too_far = int(time.time()) + 35 * 86400
         with self.assertRaises(ValueError) as ctx2:
-            publish_video_post(cfg, {}, {"video_id": "v123", "schedule_time": too_far})
+            publish_video_post(
+                cfg, {}, {"video_id": "v123", "schedule_time": too_far}
+            )
         self.assertIn("exceeds maximum schedule window", str(ctx2.exception))
+
+    def test_openai_models_and_chat_completions_routes(self):
+        models_resp = handle_request(
+            {"method": "GET", "path": "/custom/tiktok/v1/models"}
+        )
+        self.assertEqual(models_resp["status"], 200)
+        self.assertEqual(
+            json.loads(models_resp["body"])["data"][0]["id"], "tiktok-studio"
+        )
+
+        chat_resp = handle_request(
+            {
+                "method": "POST",
+                "path": "/custom/tiktok/v1/chat/completions",
+                "body": json.dumps({"messages": [{"role": "user", "content": "hi"}]}),
+            }
+        )
+        self.assertEqual(chat_resp["status"], 200)
+        self.assertEqual(json.loads(chat_resp["body"])["object"], "chat.completion")
+
+        wrong_method = handle_request(
+            {"method": "GET", "path": "/custom/tiktok/v1/chat/completions"}
+        )
+        self.assertEqual(wrong_method["status"], 404)
 
 
 if __name__ == "__main__":

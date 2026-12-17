@@ -1,25 +1,44 @@
-"""Self-contained HTML UI owned inside the TikTok Creator Studio module."""
+"""Self-contained XSS-hardened HTML UI owned inside the TikTok Creator Studio module."""
+
+from __future__ import annotations
+
+import html
+import json
+from typing import Optional
 
 from .client import build_masked_config_view, load_module_config
+from .domain import MODULE_VERSION, sanitize_ui_namespace
 
 
-def render_module_ui_html(namespace: str = "/tiktok") -> str:
-    clean_ns = (namespace or "/tiktok").rstrip("/") or "/tiktok"
-    cfg = load_module_config()
-    masked = build_masked_config_view(cfg)
-    base_url = masked.get("base_url") or "https://www.tiktok.com"
-    enabled = masked.get("enabled", True)
-    configured = masked.get("configured", False)
-    masked_cookie = masked.get("masked_cookie") or "not set"
-    masked_csrf = masked.get("masked_csrf_token") or "not set"
-    badge_text = "Configured" if configured else "Not Configured"
+def render_module_ui_html(
+    namespace: str = "/custom/tiktok", cfg: Optional[dict] = None
+) -> str:
+    clean_ns = sanitize_ui_namespace(namespace, default="/custom/tiktok")
+    active_cfg = cfg if isinstance(cfg, dict) else load_module_config()
+    masked = build_masked_config_view(active_cfg)
+
+    esc_ns = html.escape(clean_ns, quote=True)
+    js_ns = json.dumps(clean_ns).replace("</", "<\\/")
+    esc_ver = html.escape(MODULE_VERSION, quote=True)
+    esc_base_url = html.escape(
+        str(masked.get("base_url") or "https://www.tiktok.com"), quote=True
+    )
+    enabled = bool(masked.get("enabled", True))
+    configured = bool(masked.get("configured", False))
+    esc_cookie = html.escape(str(masked.get("masked_cookie") or "not set"), quote=True)
+    esc_csrf = html.escape(
+        str(masked.get("masked_csrf_token") or "not set"), quote=True
+    )
+    esc_badge = html.escape(
+        "Configured" if configured else "Not Configured", quote=True
+    )
 
     return f"""<!DOCTYPE html>
 <html lang="en">
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>TikTok Creator Studio Config &amp; HAR Import</title>
+<title>TikTok Creator Studio Config &amp; HAR Import (v{esc_ver})</title>
 <style>
   *, *::before, *::after {{ box-sizing: border-box; margin: 0; padding: 0; }}
   body {{ font-family: system-ui, -apple-system, sans-serif; background: #0d0f14; color: #e2e8f0; padding: 32px 20px; }}
@@ -50,8 +69,8 @@ def render_module_ui_html(namespace: str = "/tiktok") -> str:
 <div class="container">
   <div class="header">
     <div>
-      <h1>TikTok Creator Studio Config &amp; HAR Import</h1>
-      <p class="sub">Self-contained module UI routed under <code>{clean_ns}</code> · HAR endpoint: <code>{clean_ns}/v1/config/har</code></p>
+      <h1>TikTok Creator Studio Config &amp; HAR Import <span class="badge">v{esc_ver}</span></h1>
+      <p class="sub">Self-contained module UI routed under <code>{esc_ns}</code> · MCP: <code>{esc_ns}/mcp</code> · HAR: <code>{esc_ns}/v1/config/har</code></p>
     </div>
     <div class="nav-links">
       <a class="nav-link" href="/dashboard#provider-settings">← Provider Settings</a>
@@ -62,7 +81,7 @@ def render_module_ui_html(namespace: str = "/tiktok") -> str:
   <div class="card">
     <div class="card-header">
       <h2>Import HAR Capture (download-tiktok.har)</h2>
-      <code>{clean_ns}/v1/config/har</code>
+      <code>{esc_ns}/v1/config/har</code>
     </div>
     <div class="field">
       <label for="har-file">Select or drop HAR capture (.har or .json) to auto-extract Cookie and CSRF token</label>
@@ -74,13 +93,13 @@ def render_module_ui_html(namespace: str = "/tiktok") -> str:
   <div class="card">
     <div class="card-header">
       <h2>TikTok Creator Studio Settings</h2>
-      <span class="badge" id="cfg-badge">{badge_text}</span>
+      <span class="badge" id="cfg-badge">{esc_badge}</span>
     </div>
     <form id="tt-cfg-form">
       <div class="grid-2">
         <div class="field">
           <label for="tt-base-url">TikTok Base URL</label>
-          <input type="text" id="tt-base-url" value="{base_url}" placeholder="https://www.tiktok.com">
+          <input type="text" id="tt-base-url" value="{esc_base_url}" placeholder="https://www.tiktok.com">
         </div>
         <div class="field">
           <label for="tt-enabled">Module Status</label>
@@ -94,12 +113,12 @@ def render_module_ui_html(namespace: str = "/tiktok") -> str:
         <div class="field">
           <label for="tt-cookie">Session Cookie</label>
           <input type="password" id="tt-cookie" autocomplete="off" placeholder="Leave empty to keep existing cookie">
-          <div class="hint" id="hint-cookie">Current: {masked_cookie}</div>
+          <div class="hint" id="hint-cookie">Current: {esc_cookie}</div>
         </div>
         <div class="field">
           <label for="tt-csrf">CSRF Token (tt-csrf-token)</label>
           <input type="password" id="tt-csrf" autocomplete="off" placeholder="Leave empty to keep existing CSRF token">
-          <div class="hint" id="hint-csrf">Current: {masked_csrf}</div>
+          <div class="hint" id="hint-csrf">Current: {esc_csrf}</div>
         </div>
       </div>
       <button type="submit" class="btn">Save TikTok Configuration</button>
@@ -109,7 +128,7 @@ def render_module_ui_html(namespace: str = "/tiktok") -> str:
 </div>
 <script>
 (function() {{
-  const ns = "{clean_ns}";
+  const ns = {js_ns};
   const harStatus = document.getElementById("har-status");
   const cfgStatus = document.getElementById("cfg-status");
   const hintCookie = document.getElementById("hint-cookie");
